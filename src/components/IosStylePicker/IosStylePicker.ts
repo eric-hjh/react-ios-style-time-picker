@@ -40,6 +40,12 @@ class IosStylePicker {
   private exceedA: number;
   private moveT: number;
   private moving: boolean;
+  // True only between _touchstart and _touchend, i.e. while this picker
+  // itself has an active drag. Gates the document-wide mouseup listener,
+  // which (unlike touchstart) cannot be gated by `evt.target`: it needs to
+  // fire wherever the release happens, but without this it would also fire
+  // for a mouseup anywhere on the page that never dragged this picker.
+  private dragging: boolean;
 
   private targetElement: HTMLElement;
   private html: IosStylePickerHtml | undefined;
@@ -48,6 +54,7 @@ class IosStylePicker {
     touchstart: (evt: IosStylePickerUserEvent) => void;
     touchmove: (evt: IosStylePickerUserEvent) => void;
     touchend: (evt: IosStylePickerUserEvent) => void;
+    mouseup: (evt: IosStylePickerUserEvent) => void;
     wheel: (evt: WheelEvent) => void;
   };
 
@@ -82,6 +89,7 @@ class IosStylePicker {
     this.exceedA = 10;
     this.moveT = 0;
     this.moving = false;
+    this.dragging = false;
 
     this.targetElement = targetElement;
     if (!this.targetElement) {
@@ -97,15 +105,16 @@ class IosStylePicker {
 
     this.events = {
       touchstart: this._createEventListener('touchstart'),
-      touchmove: this._createEventListener('touchmove'),
+      touchmove: this._createMoveListener(),
       touchend: this._createEventListener('touchend'),
+      mouseup: this._createEndListener(),
       wheel: this._createWheelListener(),
     };
 
     this.html?.addEventListener('touchstart', this.events.touchstart);
     document.addEventListener('mousedown', this.events.touchstart);
     this.html?.addEventListener('touchend', this.events.touchend);
-    document.addEventListener('mouseup', this.events.touchend);
+    document.addEventListener('mouseup', this.events.mouseup);
     this.html?.addEventListener('wheel', this.events.wheel);
 
     if (this.source.length) {
@@ -113,9 +122,7 @@ class IosStylePicker {
     }
   }
 
-  private _createEventListener(
-    eventName: 'touchstart' | 'touchmove' | 'touchend'
-  ) {
+  private _createEventListener(eventName: 'touchstart' | 'touchend') {
     return (evt: IosStylePickerUserEvent) => {
       if (!this.html?.equalOrContains(evt.target)) {
         return;
@@ -126,6 +133,58 @@ class IosStylePicker {
       evt.preventDefault();
       this[`_${eventName}`](evt);
     };
+  }
+
+  // `document`'s mouseup is not gated by `evt.target`, unlike the native
+  // `touchend` above: it only fires while a drag is active (the listener is
+  // attached in _touchstart and removed in _touchend), and by then the
+  // pointer has often moved past the wheel's own element, so requiring the
+  // release to land back on it would leave the gesture never finishing.
+  private _createEndListener() {
+    return (evt: IosStylePickerUserEvent) => {
+      if (this.source.length === 0 || !this.dragging) {
+        return;
+      }
+      evt.preventDefault();
+      this._touchend();
+    };
+  }
+
+  // Unlike touchstart/touchend, a move is checked against the viewport
+  // rather than `evt.target`: a mouse that is dragged outside the wheel
+  // stops matching `equalOrContains` and would otherwise freeze mid-drag
+  // (no further move or up event ever reaches it). Leaving the viewport is
+  // instead treated as an immediate release, so the gesture ends right
+  // there with whatever momentum was already gathered. The check is against
+  // the viewport, not the wheel's own small element: real browsers don't
+  // deliver a mousemove per pixel, so an ordinary drag easily jumps outside
+  // a ~150px-tall element between two consecutive events, which would wrongly
+  // end the gesture before it gathers any movement at all.
+  private _createMoveListener() {
+    return (evt: IosStylePickerUserEvent) => {
+      if (this.source.length === 0) {
+        return;
+      }
+      evt.preventDefault();
+      if (!this._isWithinViewport(evt)) {
+        this._touchend();
+        return;
+      }
+      this._touchmove(evt);
+    };
+  }
+
+  private _isWithinViewport(evt: IosStylePickerUserEvent) {
+    const touch = (evt as TouchEvent).touches?.[0];
+    const clientX = touch ? touch.clientX : (evt as MouseEvent).clientX;
+    const clientY = touch ? touch.clientY : (evt as MouseEvent).clientY;
+
+    return (
+      clientX >= 0 &&
+      clientX <= window.innerWidth &&
+      clientY >= 0 &&
+      clientY <= window.innerHeight
+    );
   }
 
   private _createWheelListener() {
@@ -192,6 +251,7 @@ class IosStylePicker {
     window.clearTimeout(this.wheelEndTimer);
     this.html.addEventListener('touchmove', this.events.touchmove);
     document.addEventListener('mousemove', this.events.touchmove);
+    this.dragging = true;
 
     const eventY =
       (evt as MouseEvent).clientY ?? (evt as TouchEvent).touches[0].clientY;
@@ -247,6 +307,7 @@ class IosStylePicker {
 
     this.html.removeEventListener('touchmove', this.events.touchmove);
     document.removeEventListener('mousemove', this.events.touchmove);
+    this.dragging = false;
 
     const v = this._getInitV(/*touchData*/);
 
@@ -454,7 +515,7 @@ class IosStylePicker {
     this.html?.removeEventListener('wheel', this.events.wheel);
     document.removeEventListener('mousedown', this.events.touchstart);
     document.removeEventListener('mousemove', this.events.touchmove);
-    document.removeEventListener('mouseup', this.events.touchend);
+    document.removeEventListener('mouseup', this.events.mouseup);
 
     this.html?.clear();
   }

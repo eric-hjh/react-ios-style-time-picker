@@ -127,6 +127,8 @@ Exported types: `TimePickerProps`, `TimePickerValue`, `TimePickerLocale`.
 - **Input methods:** each wheel can be moved by touch drag, mouse drag, and mouse
   wheel scrolling. A wheel scroll settles on the nearest item shortly after the
   scroll input stops, the same way a drag release snaps to the nearest item.
+- **Dragging outside the wheel:** a drag keeps following the pointer outside the
+  wheel; leaving the browser window ends it like a release.
 - **Initial value priority:** `value` → `defaultValue` → `initTime` → current time.
   `defaultValue` / `initTime` are read on mount only.
 - **`onChange` on mount:** in uncontrolled mode `onChange` is called once after mount with
