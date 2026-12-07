@@ -1,5 +1,5 @@
 import './TimePicker.css';
-import { useEffect, useRef } from 'react';
+import { createElement, useEffect, useRef, type ReactElement } from 'react';
 
 import TimePickerSource, { LOCALE_MAP } from './TimePickerSource';
 import IosStylePicker from './IosStylePicker/IosStylePicker';
@@ -97,7 +97,7 @@ const TimePicker = ({
   className: _className,
   hourFormat = '12',
   locale = 'en',
-}: TimePickerProps) => {
+}: TimePickerProps): ReactElement => {
   const className =
     'react-ios-style-time-picker' + (_className ? ` ${_className}` : '');
 
@@ -328,12 +328,18 @@ const TimePicker = ({
     ref.applyLocale?.(locale);
   }, [locale, ref]);
 
-  return (
-    <div className={className}>
-      {hourFormat === '12' && <div ref={ampmPickerRef} />}
-      <div ref={hourPickerRef} />
-      <div ref={minutePickerRef} />
-    </div>
+  // createElement rather than JSX on purpose: the JSX runtime import
+  // (`react/jsx-runtime`) is not external, so the library build would bundle
+  // it - about a third of the bundle, and always the build machine's React
+  // version, whose elements an app on another React major rejects (React
+  // 19's are not valid elements to React 17/18). createElement comes from
+  // the app's own `react`, which stays external.
+  return createElement(
+    'div',
+    { className },
+    hourFormat === '12' && createElement('div', { ref: ampmPickerRef }),
+    createElement('div', { ref: hourPickerRef }),
+    createElement('div', { ref: minutePickerRef })
   );
 };
 

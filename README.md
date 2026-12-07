@@ -16,6 +16,8 @@ Check out the live demo here: [Live Demo](https://eric-hjh.github.io/react-ios-s
 npm i react-ios-style-time-picker
 ```
 
+Requires React 17 or later (`react` and `react-dom` are peer dependencies).
+
 ## Usage
 
 ### 12 hours format
