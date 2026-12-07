@@ -38,6 +38,7 @@ class IosStylePicker {
   private sensitivity: number;
   private wheelCount: number;
   private exceedA: number;
+  private maxOverscroll: number;
   private moveT: number;
   private moving: boolean;
   // True only between _touchstart and _touchend, i.e. while this picker
@@ -85,6 +86,14 @@ class IosStylePicker {
     const count = options.count ?? 20;
     this.wheelCount = count - (count % 4); // 4의 배수여야 함
     this.sensitivity = options.sensitivity ?? 8;
+
+    // Cap on how far a non-infinite wheel can rubber-band past either end,
+    // in item units. Past-boundary input used to be damped by a flat 0.3x
+    // with no limit, so a long drag/scroll could leave `scroll` arbitrarily
+    // far out; since the snap-back animation's duration grows with that
+    // distance (see _snapAfterWheel/_animateMoveByInitV), it could take a
+    // very long time to spring back. Clamping the overscroll bounds that.
+    this.maxOverscroll = 1;
 
     this.exceedA = 10;
     this.moveT = 0;
@@ -209,11 +218,7 @@ class IosStylePicker {
     const moveToScroll =
       this.variant === 'infinite'
         ? normalize(baseMoveToControl, this.source.length)
-        : baseMoveToControl < 0
-        ? baseMoveToControl * 0.3
-        : baseMoveToControl > this.source.length
-        ? this.source.length + (baseMoveToControl - this.source.length) * 0.3
-        : baseMoveToControl;
+        : this._rubberBand(baseMoveToControl);
 
     this.scroll = this._moveTo(moveToScroll);
 
@@ -274,13 +279,38 @@ class IosStylePicker {
     const moveToScroll =
       this.variant === 'infinite'
         ? normalize(baseMoveToControl, this.source.length)
-        : baseMoveToControl < 0
-        ? baseMoveToControl * 0.3 // 무한 스크롤이 아니면 스크롤이 좀 덜 되게 조정
-        : baseMoveToControl > this.source.length
-        ? this.source.length + (baseMoveToControl - this.source.length) * 0.3 // 무한 스크롤이 아니면 스크롤이 좀 덜 되게 조정
-        : baseMoveToControl;
+        : this._rubberBand(baseMoveToControl); // 무한 스크롤이 아니면 스크롤이 좀 덜 되게 조정
 
     this.touchData.touchScroll = this._moveTo(moveToScroll);
+  }
+
+  /**
+   * Damps `value` once it passes either end of a non-infinite source,
+   * asymptotically approaching `maxOverscroll` past the boundary instead of
+   * growing without limit (previously a flat 0.3x of however far past the
+   * end the input went). Keeps the eventual snap-back animation short and
+   * roughly constant regardless of how hard the wheel was dragged/scrolled.
+   */
+  private _rubberBand(value: number) {
+    if (value < 0) {
+      const over = -value;
+      return -(
+        (this.maxOverscroll * over) /
+        (over + this.maxOverscroll)
+      );
+    }
+    // Measured from the last item (length - 1), mirroring the first item
+    // (0) above. It used to be measured from `length`, one past the last
+    // item, so that end moved a full item undamped before any resistance
+    // and could overshoot almost twice as far as the other end.
+    const last = this.source.length - 1;
+    if (value > last) {
+      const over = value - last;
+      return (
+        last + (this.maxOverscroll * over) / (over + this.maxOverscroll)
+      );
+    }
+    return value;
   }
 
   private _getInitV() {
