@@ -4,7 +4,7 @@
 
 ![React iOS style time picker demo](assets/example.gif)
 
-A lightweight, customizable **iOS-style rolling wheel time picker** component for your next **React** app — supports 12/24-hour format, infinite scroll, multiple locales, and touch, mouse drag, and mouse wheel input.
+A lightweight, customizable **iOS-style rolling wheel time picker** component for your next **React** app — supports 12/24-hour format, infinite scroll, multiple locales, and touch, mouse drag, and mouse wheel and trackpad input.
 
 ## Demo
 
@@ -125,8 +125,11 @@ Exported types: `TimePickerProps`, `TimePickerValue`, `TimePickerLocale`.
 ### Behavior notes
 
 - **Input methods:** each wheel can be moved by touch drag, mouse drag, and mouse
-  wheel scrolling. A wheel scroll settles on the nearest item shortly after the
-  scroll input stops, the same way a drag release snaps to the nearest item.
+  wheel or trackpad scrolling. A wheel scroll settles on the nearest item shortly
+  after the scroll input stops, the same way a drag release snaps to the nearest item.
+- **Ends of the list:** pushing past the first or last item stretches the wheel by up
+  to about one item and springs straight back. Trackpad momentum that reaches the end
+  only bumps it slightly.
 - **Dragging outside the wheel:** a drag keeps following the pointer outside the
   wheel; leaving the browser window ends it like a release.
 - **Initial value priority:** `value` → `defaultValue` → `initTime` → current time.

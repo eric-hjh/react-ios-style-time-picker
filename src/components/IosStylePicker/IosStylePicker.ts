@@ -15,6 +15,22 @@ interface IosStylePickerTouchData {
 }
 type IosStylePickerUserEvent = MouseEvent | TouchEvent;
 
+// How long the wheel must go quiet before a wheel gesture counts as over.
+// A trackpad's momentum tail sends a wheel event roughly every frame
+// (~16ms) until it dies out, so a gap this long means it has really ended.
+const WHEEL_GESTURE_GAP_MS = 150;
+
+// A wheel tick is taken for a trackpad's momentum tail (rather than a finger
+// still on the trackpad) once the last MOMENTUM_TICKS same-direction deltas
+// have only shrunk, by at least 1 - MOMENTUM_DECAY overall. See
+// _isWheelMomentum.
+const MOMENTUM_TICKS = 4;
+const MOMENTUM_DECAY = 0.9;
+
+// How far (in items) momentum arriving at an end may bump past it, versus
+// maxOverscroll for a finger deliberately pushing on past the end.
+const MOMENTUM_MAX_OVERSCROLL = 0.3;
+
 export interface IosStylePickerOptions {
   variant?: IosStylePickerVariant;
   source: IosStylePickerSourceItem[];
@@ -39,6 +55,30 @@ class IosStylePicker {
   private wheelCount: number;
   private exceedA: number;
   private maxOverscroll: number;
+  // Set to which boundary a wheel overscroll snapped back from, or 'none'.
+  // While set, a further wheel tick that would only push deeper past that
+  // same boundary is ignored instead of re-extending the overscroll: a
+  // trackpad's own momentum/inertia keeps sending decaying wheel events for
+  // a second or more after the user's finger actually lifts, all in the
+  // same direction, and the engine has no way to tell that tail apart from
+  // real input. Once it has started snapping back it commits to that
+  // instead of being continually dragged out again, so the return still
+  // finishes on its own short, bounded schedule (see _snapAfterWheel)
+  // regardless of how long the real momentum keeps going.
+  //
+  // It stays set until the wheel goes quiet for WHEEL_GESTURE_GAP_MS (see
+  // snapBackReleaseTimer), not merely until the snap-back animation ends:
+  // that animation only takes ~0.35s, and releasing it there let the rest
+  // of the momentum tail push past the boundary again and again in ever
+  // smaller twitches, which read as the wheel stuttering at the end.
+  // A tick in the other direction, a drag or a programmatic select() clears
+  // it immediately.
+  private snapBackDirection: 'none' | 'low' | 'high';
+  private snapBackReleaseTimer: number | undefined;
+  // Recent wheel ticks of the current gesture, for _isWheelMomentum.
+  private recentWheelDeltas: number[];
+  private lastWheelTime: number;
+  private lastWheelSign: number;
   private moveT: number;
   private moving: boolean;
   // True only between _touchstart and _touchend, i.e. while this picker
@@ -96,6 +136,10 @@ class IosStylePicker {
     this.maxOverscroll = 1;
 
     this.exceedA = 10;
+    this.snapBackDirection = 'none';
+    this.recentWheelDeltas = [];
+    this.lastWheelTime = 0;
+    this.lastWheelSign = 0;
     this.moveT = 0;
     this.moving = false;
     this.dragging = false;
@@ -204,27 +248,162 @@ class IosStylePicker {
       if (this.source.length === 0) {
         return;
       }
+      const deltaY = this._wheelDeltaPx(evt);
+      // No vertical movement (a horizontal swipe, shift+wheel): not ours.
+      // Leave it to the page (so it can still scroll sideways over the
+      // picker), and don't let it disturb a snap-back or the momentum
+      // tracking, which it would otherwise reset mid-gesture.
+      if (deltaY === 0) {
+        return;
+      }
       evt.preventDefault();
-      this._wheel(evt);
+      this._wheel(deltaY);
     };
   }
 
-  private _wheel(evt: WheelEvent) {
+  /**
+   * evt.deltaY in pixels. Most browsers already report pixels, but Firefox
+   * reports a mouse wheel in lines (deltaMode 1, about 3 per notch), which
+   * read as pixels barely moved the wheel at all. A line is taken as one
+   * item and a page as the picker's height.
+   */
+  private _wheelDeltaPx(evt: WheelEvent) {
+    switch (evt.deltaMode) {
+      case WheelEvent.DOM_DELTA_LINE:
+        return evt.deltaY * this.itemHeight;
+      case WheelEvent.DOM_DELTA_PAGE:
+        return evt.deltaY * this.targetElement.offsetHeight;
+      default:
+        return evt.deltaY;
+    }
+  }
+
+  private _wheel(deltaY: number) {
+    const scrollAdd = deltaY / this.itemHeight;
+
+    if (this.variant === 'infinite') {
+      this._stop();
+      window.clearTimeout(this.wheelEndTimer);
+      this.scroll = this._moveTo(
+        normalize(scrollAdd + this.scroll, this.source.length)
+      );
+      this.wheelEndTimer = window.setTimeout(() => {
+        this._snapAfterWheel();
+      }, WHEEL_GESTURE_GAP_MS);
+      return;
+    }
+
+    // Only a non-infinite wheel has ends to overscroll, so only it needs
+    // to tell a finger from the momentum tail.
+    const momentum = this._isWheelMomentum(scrollAdd);
+    const pushing = (dir: 'none' | 'low' | 'high') =>
+      (dir === 'low' && scrollAdd < 0) || (dir === 'high' && scrollAdd > 0);
+
+    // Already snapping back from an overscroll on this side, and this tick
+    // would only push further the same way: it is the trackpad's momentum
+    // tail (see snapBackDirection), so commit to the snap-back already
+    // under way and ignore it; a tick the other way (genuinely trying to
+    // scroll back into range) is still handled normally below.
+    if (pushing(this.snapBackDirection)) {
+      // The tail is still coming: keep ignoring it until it goes quiet.
+      this._holdSnapBackDirection();
+      return;
+    }
+
+    // Past an end and the momentum tail has just started: the finger has
+    // lifted, so stop following the input and let the snap-back started by
+    // the previous tick run its course.
+    const overscrolled = this._overscrollDirection(this.scroll);
+    if (momentum && pushing(overscrolled)) {
+      this.snapBackDirection = overscrolled;
+      this._holdSnapBackDirection();
+      return;
+    }
+
     this._stop();
     window.clearTimeout(this.wheelEndTimer);
 
-    const scrollAdd = evt.deltaY / this.itemHeight;
-    const baseMoveToControl = scrollAdd + this.scroll;
-    const moveToScroll =
-      this.variant === 'infinite'
-        ? normalize(baseMoveToControl, this.source.length)
-        : this._rubberBand(baseMoveToControl);
+    // Add the tick to the *undamped* position, then damp the result, so
+    // that pushing on past an end keeps stretching further instead of
+    // compounding the damping tick after tick. Momentum arriving at an end
+    // only bumps a little past it; a finger pushing on can stretch further.
+    this.scroll = this._moveTo(
+      this._rubberBand(
+        this._unRubberBand(this.scroll) + scrollAdd,
+        momentum ? MOMENTUM_MAX_OVERSCROLL : this.maxOverscroll
+      )
+    );
 
-    this.scroll = this._moveTo(moveToScroll);
+    // Rubber-banding past either end: start snapping back right away
+    // instead of waiting out the usual "has wheeling stopped?" debounce
+    // below. While the finger keeps pushing, each further tick interrupts
+    // that snap-back and stretches the wheel again, so it follows the
+    // finger; once the momentum tail takes over it is latched and ignored.
+    const dir = this._overscrollDirection(this.scroll);
+    if (dir !== 'none') {
+      if (momentum) {
+        this.snapBackDirection = dir;
+        this._holdSnapBackDirection();
+      } else {
+        this._clearSnapBackDirection();
+      }
+      this._snapAfterWheel();
+      return;
+    }
 
+    this._clearSnapBackDirection();
     this.wheelEndTimer = window.setTimeout(() => {
       this._snapAfterWheel();
-    }, 150);
+    }, WHEEL_GESTURE_GAP_MS);
+  }
+
+  /**
+   * Guesses whether this wheel tick belongs to a trackpad's momentum tail
+   * rather than to a finger still on the trackpad. Browsers don't expose
+   * that, but the tail is easy to spot: same-direction deltas that only
+   * ever shrink, tick after tick, while a finger's deltas wobble or hold
+   * steady. Any pause or change of direction starts a new gesture.
+   */
+  private _isWheelMomentum(scrollAdd: number) {
+    const now = Date.now();
+    const sign = Math.sign(scrollAdd);
+    if (
+      now - this.lastWheelTime > WHEEL_GESTURE_GAP_MS ||
+      sign !== this.lastWheelSign
+    ) {
+      this.recentWheelDeltas = [];
+    }
+    this.lastWheelTime = now;
+    this.lastWheelSign = sign;
+
+    const deltas = this.recentWheelDeltas;
+    deltas.push(Math.abs(scrollAdd));
+    if (deltas.length > MOMENTUM_TICKS) deltas.shift();
+
+    return (
+      deltas.length === MOMENTUM_TICKS &&
+      deltas.every((d, i) => i === 0 || d <= deltas[i - 1]) &&
+      deltas[deltas.length - 1] < deltas[0] * MOMENTUM_DECAY
+    );
+  }
+
+  private _overscrollDirection(scroll: number): 'none' | 'low' | 'high' {
+    if (scroll < 0) return 'low';
+    if (scroll > this.source.length - 1) return 'high';
+    return 'none';
+  }
+
+  /** (Re)starts the countdown that releases snapBackDirection once the wheel goes quiet. */
+  private _holdSnapBackDirection() {
+    window.clearTimeout(this.snapBackReleaseTimer);
+    this.snapBackReleaseTimer = window.setTimeout(() => {
+      this.snapBackDirection = 'none';
+    }, WHEEL_GESTURE_GAP_MS);
+  }
+
+  private _clearSnapBackDirection() {
+    window.clearTimeout(this.snapBackReleaseTimer);
+    this.snapBackDirection = 'none';
   }
 
   private async _snapAfterWheel() {
@@ -254,6 +433,9 @@ class IosStylePicker {
     }
 
     window.clearTimeout(this.wheelEndTimer);
+    // A drag is a fresh gesture: it must not inherit a wheel snap-back's
+    // "ignore this direction" state, or later wheel ticks would be dropped.
+    this._clearSnapBackDirection();
     this.html.addEventListener('touchmove', this.events.touchmove);
     document.addEventListener('mousemove', this.events.touchmove);
     this.dragging = true;
@@ -291,13 +473,10 @@ class IosStylePicker {
    * end the input went). Keeps the eventual snap-back animation short and
    * roughly constant regardless of how hard the wheel was dragged/scrolled.
    */
-  private _rubberBand(value: number) {
+  private _rubberBand(value: number, max = this.maxOverscroll) {
     if (value < 0) {
       const over = -value;
-      return -(
-        (this.maxOverscroll * over) /
-        (over + this.maxOverscroll)
-      );
+      return -((max * over) / (over + max));
     }
     // Measured from the last item (length - 1), mirroring the first item
     // (0) above. It used to be measured from `length`, one past the last
@@ -306,11 +485,26 @@ class IosStylePicker {
     const last = this.source.length - 1;
     if (value > last) {
       const over = value - last;
-      return (
-        last + (this.maxOverscroll * over) / (over + this.maxOverscroll)
-      );
+      return last + (max * over) / (over + max);
     }
     return value;
+  }
+
+  /** Inverse of _rubberBand (with the default cap): damped position → raw input. */
+  private _unRubberBand(scroll: number) {
+    const max = this.maxOverscroll;
+    // Just short of the cap, where the inverse would blow up.
+    const damped = (over: number) => Math.min(over, max * 0.999);
+    if (scroll < 0) {
+      const over = damped(-scroll);
+      return -((max * over) / (max - over));
+    }
+    const last = this.source.length - 1;
+    if (scroll > last) {
+      const over = damped(scroll - last);
+      return last + (max * over) / (max - over);
+    }
+    return scroll;
   }
 
   private _getInitV() {
@@ -489,6 +683,9 @@ class IosStylePicker {
         // also clears `moving` so a programmatic select during inertia
         // doesn't leave the picker thinking it is still animating
         this._stop();
+        // and drops any wheel snap-back's "ignore this direction" state,
+        // which would otherwise outlive the value it was guarding
+        this._clearSnapBackDirection();
         const finalScroll = i;
         this._selectByScroll(finalScroll);
         return;
@@ -538,6 +735,7 @@ class IosStylePicker {
   destroy() {
     this._stop();
     window.clearTimeout(this.wheelEndTimer);
+    this._clearSnapBackDirection();
 
     this.html?.removeEventListener('touchstart', this.events.touchstart);
     this.html?.removeEventListener('touchmove', this.events.touchmove);
